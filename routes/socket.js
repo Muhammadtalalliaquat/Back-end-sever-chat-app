@@ -1,209 +1,220 @@
+import Joi from "joi";
 import { Server } from "socket.io";
-import User from "../models/user.js";
-import Message from "../models/message.js";
+import { corsOrigin } from "../config.js";
+import { col, memberKey, nextMessageId } from "../database/db.js";
+import { userFromToken } from "../lib/auth.js";
+import { HttpError } from "../lib/http.js";
+import { removeFile } from "../lib/storage.js";
+import {
+  contactIds, conversationIdsOf, markAllDelivered, MAX_MESSAGE_LENGTH, requireMember, serializeMessages,
+} from "../lib/chat.js";
+import {
+  addSocket, convRoom, emitToUsers, isOnline, onlineIds, removeSocket, setIo, userRoom,
+} from "../lib/realtime.js";
 
-const setupSocket = (appServer) => {
-  const userSockets = {};
-  const onlineUsers = {};
-  let messages = [];
+const schemas = {
+  send: Joi.object({
+    conversationId: Joi.string().guid().required(),
+    body: Joi.string().trim().max(MAX_MESSAGE_LENGTH).allow("").default(""),
+    attachmentId: Joi.string().guid().allow(null),
+    replyToId: Joi.number().integer().positive().allow(null),
+    clientId: Joi.string().max(64),
+  }).custom((v, helpers) => (v.body || v.attachmentId ? v : helpers.message("Write a message or attach a file."))),
+  messageId: Joi.object({ messageId: Joi.number().integer().positive().required() }),
+  react: Joi.object({ messageId: Joi.number().integer().positive().required(), emoji: Joi.string().max(16).allow(null).required() }),
+  read: Joi.object({ conversationId: Joi.string().guid().required(), messageId: Joi.number().integer().min(0).required() }),
+  typing: Joi.object({ conversationId: Joi.string().guid().required(), isTyping: Joi.boolean().required() }),
+};
 
-  const io = new Server(appServer, {
-    cors: {
-      origin: "*",
-      methods: ["GET", "POST"],
-    },
+function parse(schema, data) {
+  const { error, value } = schema.validate(data ?? {}, { stripUnknown: true });
+  if (error) throw new HttpError(400, error.details[0].message.replace(/"/g, ""));
+  return value;
+}
+
+async function receiptFor(conversationId, userId) {
+  const m = await col.members.findOne({ _id: memberKey(conversationId, userId) });
+  return { conversationId, userId, lastReadId: m?.lastReadId || 0, lastDeliveredId: m?.lastDeliveredId || 0 };
+}
+
+// Ties an uploaded file to a new message. Only the uploader's own, finished,
+// unsent upload for this conversation qualifies, and only once.
+async function claimUpload(attachmentId, conversationId, userId, messageId) {
+  const upload = await col.uploads.findOneAndUpdate(
+    { _id: attachmentId, uploaderId: userId, conversationId, stored: true, messageId: null },
+    { $set: { messageId } },
+    { returnDocument: "after" },
+  );
+  if (upload) return upload;
+  const found = await col.uploads.findOne({ _id: attachmentId });
+  if (!found || found.uploaderId !== userId || found.conversationId !== conversationId) throw new HttpError(404, "File not found");
+  if (found.messageId) throw new HttpError(409, "This file was already sent.");
+  throw new HttpError(400, "The file didn't finish uploading. Try again.");
+}
+
+export default function setupSocket(httpServer) {
+  const io = new Server(httpServer, { cors: { origin: corsOrigin, credentials: true } });
+  setIo(io);
+
+  // Every socket must carry a valid JWT; the user id always comes from it,
+  // never from event payloads.
+  io.use(async (socket, next) => {
+    try {
+      socket.data.user = await userFromToken(socket.handshake.auth?.token);
+      // Loaded here so the connection handler can join rooms synchronously,
+      // before the client can emit anything.
+      socket.data.conversationIds = await conversationIdsOf(socket.data.user._id);
+      next();
+    } catch (err) {
+      next(new Error(err.message || "Unauthorized"));
+    }
   });
 
+  // Everything in this handler before the final async block runs synchronously,
+  // so rooms and listeners exist before the client's first event arrives.
   io.on("connection", (socket) => {
-    console.log(`User connected:`, socket.id);
+    const meId = socket.data.user._id;
+    const sendTimes = [];
+    socket.join(userRoom(meId));
+    for (const id of socket.data.conversationIds) socket.join(convRoom(id));
+    const cameOnline = addSocket(meId);
 
-    socket.on("register_user", async (user) => {
-      if (!user || !user._id) {
-        console.log("Invalid user object received:", user);
-        return;
-      }
-
-      const userId = user._id;
-      const socketId = socket.id;
-
-      userSockets[userId] = socketId;
-
-      console.log("Connected User IDs:", userSockets);
-
-      try {
-        let allUsers = await User.find({
-          _id: { $ne: user._id },
-        }).select("-password");
-
-        console.log("All Users:", allUsers);
-
-        socket.on("Fetch user", async ({ email, _id }) => {
-          const user = await User.findOne({ email, _id });
-          const friends = await User.find({ _id: { $ne: _id } });
-
-          socket.emit("fetch_user", { friendList: friends });
-        });
-
-        io.emit("all_users", allUsers);
-      } catch (error) {
-        console.error("Error fetching users:", error);
-      }
-    });
-
-    socket.on("user_online", ({ userId }) => {
-      userSockets[userId] = socket.id;
-      io.emit("user_status", { userId, status: "online" });
-    });
-
-    socket.on("user_offline", ({ userId }) => {
-      delete userSockets[userId];
-      io.emit("user_status", {
-        userId,
-        status: "offline",
-        onlineUsers: Object.keys(userSockets),
+    // Registers an event whose handler may throw; errors go back through the ack.
+    const on = (event, handler) =>
+      socket.on(event, async (data, ack) => {
+        const reply = typeof ack === "function" ? ack : () => {};
+        try {
+          reply({ ok: true, ...(await handler(data)) });
+        } catch (err) {
+          if (!(err instanceof HttpError)) console.error(`[socket ${event}]`, err);
+          reply({ ok: false, error: err instanceof HttpError ? err.message : "Something went wrong" });
+        }
       });
-    });
 
-    socket.on("new_chat", (data) => {
-      console.log("New message", data);
-      io.emit("new_chat", data);
-    });
+    on("presence:get", async () => ({ online: onlineIds(await contactIds(meId)) }));
 
-    socket.on("fetch_prev_chat", async ({ receiverId, senderId }) => {
-      try {
-        console.log("Fetching previous chat:", { receiverId, senderId });
+    on("message:send", async (data) => {
+      const now = Date.now();
+      while (sendTimes.length && sendTimes[0] < now - 5000) sendTimes.shift();
+      if (sendTimes.push(now) > 20) throw new HttpError(429, "You're sending messages too fast.");
 
-        let prevMessages = await Message.find({
-          $or: [
-            { receiverId, senderId },
-            { receiverId: senderId, senderId: receiverId },
-          ],
-        })
-          .sort({ createdAt: 1 })
-          .lean();
-
-        console.log("Previous messages:", prevMessages);
-
-        socket.emit("prev_chat", prevMessages);
-      } catch (error) {
-        console.error("Error fetching previous messages:", error);
+      const v = parse(schemas.send, data);
+      await requireMember(v.conversationId, meId);
+      if (v.replyToId) {
+        const target = await col.messages.findOne({ _id: v.replyToId, conversationId: v.conversationId }, { projection: { _id: 1 } });
+        if (!target) throw new HttpError(400, "The message you replied to no longer exists.");
       }
-    });
+      const id = await nextMessageId();
+      const upload = v.attachmentId ? await claimUpload(v.attachmentId, v.conversationId, meId, id) : null;
 
-    socket.on("new_message", async ({ message, senderId, receiverId }) => {
+      // Saved before anyone is told about it.
+      const doc = {
+        _id: id,
+        conversationId: v.conversationId,
+        senderId: meId,
+        body: v.body,
+        replyToId: v.replyToId || null,
+        createdAt: new Date(),
+        deletedAt: null,
+        reactions: [],
+        attachment: upload
+          ? { id: upload._id, kind: upload.kind, name: upload.name, mime: upload.mime, size: upload.size, width: upload.width, height: upload.height }
+          : null,
+      };
       try {
-        console.log("New message received:", { message, senderId, receiverId });
-
-        if (!message || !senderId || !receiverId) {
-          console.log("Invalid message data:", {
-            message,
-            senderId,
-            receiverId,
-          });
-          return;
-        }
-
-        const targetSocket = userSockets[receiverId];
-        console.log("Target Socket:", targetSocket);
-
-        const newMessage = new Message({
-          message,
-          senderId,
-          receiverId,
-          // status: targetSocket ? "delivered" : "sent",
-        });
-        await newMessage.save();
-
-        // messages.push(newMessage);
-
-        if (targetSocket) {
-          // Send message to the receiver if they are online
-          io.to(targetSocket).emit("new_message", {
-            message,
-            senderId,
-            receiverId,
-            // status: targetSocket ? "delivered" : "sent",
-          });
-          console.log("Message sent to:", receiverId, newMessage);
-        } else {
-          console.log("Receiver is offline. Message saved but not delivered.");
-        }
-      } catch (error) {
-        console.error("Error handling new_message:", error);
+        await col.messages.insertOne(doc);
+      } catch (err) {
+        if (upload) await col.uploads.updateOne({ _id: upload._id }, { $set: { messageId: null } });
+        throw err;
       }
+      await col.conversations.updateOne({ _id: v.conversationId }, { $max: { lastMessageId: id } });
+      await col.members.updateOne({ _id: memberKey(v.conversationId, meId) }, { $max: { lastReadId: id, lastDeliveredId: id } });
+
+      const [message] = await serializeMessages([doc]);
+      io.to(convRoom(v.conversationId)).emit("message:new", { message, clientId: v.clientId });
+
+      // Members who are online receive it right away.
+      const others = await col.members.find({ conversationId: v.conversationId, userId: { $ne: meId } }).toArray();
+      for (const m of others.filter((o) => isOnline(o.userId))) {
+        await col.members.updateOne({ _id: m._id }, { $max: { lastDeliveredId: id } });
+        io.to(convRoom(v.conversationId)).emit("receipt", await receiptFor(v.conversationId, m.userId));
+      }
+      return { message, clientId: v.clientId };
     });
 
-    socket.on("delete_message", async ({ messageId, senderId }) => {
-      try {
-        console.log(`Delelcting message ${messageId} from ${senderId}`);
-        const message = await Message.findById(messageId);
-
-        if (!message) {
-          console.log("message not found");
-          return;
+    on("message:delete", async (data) => {
+      const { messageId } = parse(schemas.messageId, data);
+      const msg = await col.messages.findOne({ _id: messageId });
+      if (!msg) throw new HttpError(404, "Message not found");
+      await requireMember(msg.conversationId, meId);
+      if (msg.senderId !== meId) throw new HttpError(403, "You can only delete your own messages.");
+      if (!msg.deletedAt) {
+        await col.messages.updateOne(
+          { _id: messageId },
+          { $set: { body: "", deletedAt: new Date(), reactions: [], attachment: null } },
+        );
+        // Deleting a message deletes its file too.
+        if (msg.attachment) {
+          await col.uploads.deleteOne({ _id: msg.attachment.id });
+          removeFile(msg.attachment.id).catch((err) => console.error("[file delete]", msg.attachment.id, err.message));
         }
-
-        if (message.senderId.toString() !== senderId) {
-          console.log("Unauthorized: You can only delete your own messages.");
-          return;
-        }
-
-        await Message.findByIdAndDelete(messageId);
-
-        // messages = messages.filter((msg) => msg._id.toString() !== messageId);
-
-        console.log("Message deleted successfully.");
-
-        io.to(userSockets[message.receiverId]).emit("message_deleted", {
-          messageId,
-        });
-        io.to(userSockets[senderId]).emit("message_deleted", { messageId });
-      } catch (error) {
-        console.error("Error deleting message:", error);
       }
+      const [message] = await serializeMessages([await col.messages.findOne({ _id: messageId })]);
+      io.to(convRoom(msg.conversationId)).emit("message:updated", { message });
+      return {};
     });
 
-    // socket.on("message_seen", async ({ senderId, receiverId }) => {
-    //   try {
-    //     // Update message status in database
-    //     await Message.updateMany(
-    //       { senderId, receiverId, status: { $ne: "seen" } },
-    //       { $set: { status: "seen" } }
-    //     );
+    on("message:react", async (data) => {
+      const { messageId, emoji } = parse(schemas.react, data);
+      const msg = await col.messages.findOne({ _id: messageId });
+      if (!msg || msg.deletedAt) throw new HttpError(404, "Message not found");
+      await requireMember(msg.conversationId, meId);
+      // One reaction per person: drop the old one, then add the new one.
+      await col.messages.updateOne({ _id: messageId }, { $pull: { reactions: { userId: meId } } });
+      if (emoji) await col.messages.updateOne({ _id: messageId }, { $push: { reactions: { userId: meId, emoji } } });
+      const [message] = await serializeMessages([await col.messages.findOne({ _id: messageId })]);
+      io.to(convRoom(msg.conversationId)).emit("message:updated", { message });
+      return {};
+    });
 
-    //     console.log(`Messages from ${senderId} to ${receiverId} marked as seen.`);
-
-    //     const senderSocketId = userSockets[senderId];
-    //     if (senderSocketId) {
-    //       io.to(senderSocketId).emit("message_seen_update", { senderId, receiverId });
-    //       console.log(`Sent seen update to sender: ${senderId}`);
-    //     }
-    //   } catch (error) {
-    //     console.error("Error updating message seen status:", error);
-    //   }
-    // });
-
-    socket.on("disconnect", () => {
-      console.log(`User disconnected:`, socket.id);
-      const disconnectedUserId = Object.keys(userSockets).filter(
-        (key) => userSockets[key] === socket.id
+    on("conversation:read", async (data) => {
+      const { conversationId, messageId } = parse(schemas.read, data);
+      await requireMember(conversationId, meId);
+      const conv = await col.conversations.findOne({ _id: conversationId }, { projection: { lastMessageId: 1 } });
+      const upTo = Math.min(messageId, conv?.lastMessageId || 0);
+      const res = await col.members.updateOne(
+        { _id: memberKey(conversationId, meId), lastReadId: { $lt: upTo } },
+        { $set: { lastReadId: upTo }, $max: { lastDeliveredId: upTo } },
       );
+      if (res.modifiedCount) io.to(convRoom(conversationId)).emit("receipt", await receiptFor(conversationId, meId));
+      return {};
+    });
 
-      if (disconnectedUserId) {
-        delete userSockets[disconnectedUserId];
-        console.log(`User ${disconnectedUserId} disconnected`);
+    on("typing", async (data) => {
+      const { conversationId, isTyping } = parse(schemas.typing, data);
+      // Socket rooms reflect membership, so only members can broadcast.
+      if (!socket.rooms.has(convRoom(conversationId))) throw new HttpError(404, "Conversation not found");
+      socket.to(convRoom(conversationId)).emit("typing", { conversationId, userId: meId, isTyping });
+      return {};
+    });
 
-        io.emit("all_users", Object.keys(userSockets));
-        io.emit("user_status", {
-          userId: disconnectedUserId,
-          status: "offline",
-          onlineUsers: Object.keys(userSockets),
-        });
+    socket.on("disconnect", async () => {
+      if (!removeSocket(meId)) return;
+      try {
+        const lastSeenAt = new Date();
+        await col.users.updateOne({ _id: meId }, { $set: { lastSeenAt } });
+        emitToUsers(await contactIds(meId), "presence", { userId: meId, online: false, lastSeenAt: lastSeenAt.toISOString() });
+      } catch (err) {
+        console.error("[socket disconnect]", err);
       }
     });
+
+    (async () => {
+      if (cameOnline) emitToUsers(await contactIds(meId), "presence", { userId: meId, online: true });
+      // Anything sent while this user was offline is now delivered.
+      for (const r of await markAllDelivered(meId)) io.to(convRoom(r.conversationId)).emit("receipt", r);
+    })().catch((err) => console.error("[socket connect]", err));
   });
 
   return io;
-};
-
-export default setupSocket;
+}
